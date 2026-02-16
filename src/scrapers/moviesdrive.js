@@ -590,6 +590,152 @@ class MoviesDriveScraper {
     }
   }
 
+  decodeHtmlEntities(value) {
+    const raw = String(value || '');
+    if (!raw.trim()) {
+      return '';
+    }
+
+    try {
+      // Reuse cheerio parsing to decode entities from WP rendered titles.
+      return this.normalizeWhitespace(load(`<span>${raw}</span>`).text());
+    } catch {
+      return this.normalizeWhitespace(raw);
+    }
+  }
+
+  normalizePermalink(value) {
+    const raw = String(value || '').trim();
+    if (!raw) {
+      return null;
+    }
+
+    try {
+      const parsed = /^https?:\/\//i.test(raw) ? new URL(raw) : null;
+      const pathname = parsed ? parsed.pathname : raw;
+      let permalink = pathname.startsWith('/') ? pathname : `/${pathname}`;
+      permalink = permalink.replace(/\/{2,}/g, '/');
+
+      if (!permalink.endsWith('/')) {
+        permalink = `${permalink}/`;
+      }
+
+      return permalink;
+    } catch {
+      return null;
+    }
+  }
+
+  classifyWpJsonSearchResponse(response, imdbId) {
+    const status = response?.status ?? null;
+    const headers = response?.headers || {};
+    const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+    const text = typeof response?.text === 'string' ? response.text : JSON.stringify(response?.text || '');
+    const trimmed = text.trim();
+    const looksJson = contentType.includes('json') || /^[\[{]/.test(trimmed);
+    const challengePattern = /just\s+a\s+moment|captcha|cloudflare|attention required|cf-browser-verification/i;
+
+    if (!looksJson) {
+      return {
+        classification: 'wp_json_non_json_or_challenge',
+        status,
+        contentType,
+        reason: challengePattern.test(trimmed) ? 'upstream_challenge_page' : 'non_json_wp_search_response',
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!Array.isArray(parsed)) {
+        return {
+          classification: 'wp_json_non_json_or_challenge',
+          status,
+          contentType,
+          reason: 'wp_json_unexpected_shape',
+        };
+      }
+
+      const hits = parsed
+        .map((post) => {
+          const permalink = this.normalizePermalink(post?.link || post?.slug);
+          if (!permalink) {
+            return null;
+          }
+
+          const titleRendered = post?.title?.rendered || post?.title || '';
+          const postTitle = this.decodeHtmlEntities(titleRendered) || this.decodeHtmlEntities(post?.slug);
+          const sortByDate = post?.date ? Date.parse(post.date) : null;
+
+          return {
+            document: {
+              id: post?.id ? String(post.id) : undefined,
+              imdb_id: imdbId,
+              permalink,
+              post_title: postTitle,
+              title: postTitle,
+              post_date: post?.date || null,
+              sort_by_date: Number.isFinite(sortByDate) ? sortByDate : null,
+            },
+          };
+        })
+        .filter(Boolean);
+
+      if (hits.length > 0) {
+        return {
+          classification: 'wp_json_with_hits',
+          status,
+          contentType,
+          hitsCount: hits.length,
+          parsed: { hits },
+        };
+      }
+
+      return {
+        classification: 'wp_json_no_hits',
+        status,
+        contentType,
+        hitsCount: 0,
+        parsed: { hits: [] },
+      };
+    } catch (error) {
+      return {
+        classification: 'wp_json_non_json_or_challenge',
+        status,
+        contentType,
+        reason: `wp_json_parse_error:${error.message}`,
+      };
+    }
+  }
+
+  async fetchWpPostsFallback(baseUrl, imdbId) {
+    const searchUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(
+      imdbId,
+    )}&per_page=15&_fields=id,slug,link,title.rendered,date`;
+
+    try {
+      const response = await this.http.get(searchUrl);
+      const classified = this.classifyWpJsonSearchResponse(response, imdbId);
+
+      return {
+        ...classified,
+        base: baseUrl,
+        searchUrl,
+        searchStrategy: 'wp-json',
+      };
+    } catch (error) {
+      return {
+        classification: 'wp_json_transport_error',
+        status: null,
+        contentType: null,
+        hitsCount: null,
+        reason: error.message,
+        base: baseUrl,
+        searchUrl,
+        searchStrategy: 'wp-json',
+      };
+    }
+  }
+
   buildUpstreamDiagnosticsKey(imdbId, season) {
     return `upstream:diag:${imdbId}${season ? `:S${season}` : ''}`;
   }
@@ -626,7 +772,9 @@ class MoviesDriveScraper {
     console.warn(
       `[MoviesDrive] No streams diagnostics for ${imdbId}${season ? ` S${season}` : ''}: reason=${
         reason || diagnostics.finalReason || 'unknown'
-      }, selectedBase=${diagnostics.selectedBase || 'none'}, attempts=[${attemptSummary}]`,
+      }, selectedBase=${diagnostics.selectedBase || 'none'}, selectedStrategy=${
+        diagnostics.selectedSearchStrategy || 'none'
+      }, attempts=[${attemptSummary}]`,
     );
   }
 
@@ -637,9 +785,11 @@ class MoviesDriveScraper {
       attempts: [],
       selectedBase: null,
       selectedClassification: null,
+      selectedSearchStrategy: null,
       firstFailureReason: null,
       finalReason: null,
     };
+    let hadNoHitsResponse = false;
 
     for (const baseUrl of candidateBases) {
       const searchUrl = `${baseUrl}/searchapi.php?q=${encodeURIComponent(imdbId)}`;
@@ -651,12 +801,17 @@ class MoviesDriveScraper {
         diagnostics.attempts.push({
           base: baseUrl,
           searchUrl,
+          searchStrategy: 'searchapi',
           classification: classified.classification,
           hitsCount: classified.hitsCount ?? null,
           status: classified.status ?? null,
           contentType: classified.contentType || null,
           reason: classified.reason || null,
         });
+
+        if (classified.classification === 'valid_json_no_hits') {
+          hadNoHitsResponse = true;
+        }
 
         if (!diagnostics.firstFailureReason && classified.classification !== 'valid_json_with_hits') {
           diagnostics.firstFailureReason = classified.reason || classified.classification;
@@ -665,6 +820,7 @@ class MoviesDriveScraper {
         if (classified.classification === 'valid_json_with_hits') {
           diagnostics.selectedBase = baseUrl;
           diagnostics.selectedClassification = classified.classification;
+          diagnostics.selectedSearchStrategy = 'searchapi';
           diagnostics.finalReason = 'search_hits_found';
           this.cache.set('upstream:winner-base', baseUrl, this.winningBaseCacheTtlMs);
 
@@ -678,6 +834,7 @@ class MoviesDriveScraper {
         diagnostics.attempts.push({
           base: baseUrl,
           searchUrl,
+          searchStrategy: 'searchapi',
           classification: 'transport_error',
           hitsCount: null,
           status: null,
@@ -691,9 +848,43 @@ class MoviesDriveScraper {
       }
     }
 
-    const hadNoHitsResponse = diagnostics.attempts.some(
-      attempt => attempt.classification === 'valid_json_no_hits',
-    );
+    // Stage B: fallback to WordPress REST search on the same base host.
+    for (const baseUrl of candidateBases) {
+      const classified = await this.fetchWpPostsFallback(baseUrl, imdbId);
+      diagnostics.attempts.push({
+        base: classified.base,
+        searchUrl: classified.searchUrl,
+        searchStrategy: classified.searchStrategy,
+        classification: classified.classification,
+        hitsCount: classified.hitsCount ?? null,
+        status: classified.status ?? null,
+        contentType: classified.contentType || null,
+        reason: classified.reason || null,
+      });
+
+      if (classified.classification === 'wp_json_no_hits') {
+        hadNoHitsResponse = true;
+      }
+
+      if (!diagnostics.firstFailureReason && classified.classification !== 'wp_json_with_hits') {
+        diagnostics.firstFailureReason = classified.reason || classified.classification;
+      }
+
+      if (classified.classification === 'wp_json_with_hits') {
+        diagnostics.selectedBase = baseUrl;
+        diagnostics.selectedClassification = classified.classification;
+        diagnostics.selectedSearchStrategy = 'wp-json';
+        diagnostics.finalReason = 'search_hits_found';
+        this.cache.set('upstream:winner-base', baseUrl, this.winningBaseCacheTtlMs);
+
+        return {
+          selectedBase: baseUrl,
+          searchData: classified.parsed,
+          diagnostics,
+        };
+      }
+    }
+
     diagnostics.finalReason = hadNoHitsResponse ? 'no_hits_from_all_candidates' : 'no_usable_search_response';
 
     return {

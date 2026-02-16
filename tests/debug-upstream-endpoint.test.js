@@ -53,6 +53,18 @@ test('debug endpoint returns 401 when token is missing', async () => {
   });
 });
 
+test('debug endpoint returns 404 when DEBUG_TOKEN is not configured', async () => {
+  await withEnv({ DEBUG_TOKEN: undefined }, async () => {
+    await withServer(async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/debug/upstream/tt14186672?season=1&refresh=0`);
+      assert.equal(response.status, 404);
+
+      const body = await response.json();
+      assert.equal(body.error, 'Not found');
+    });
+  });
+});
+
 test('debug endpoint returns diagnostics with valid token', async () => {
   await withEnv({ DEBUG_TOKEN: 'debug-secret' }, async () => {
     const originalProbe = __internal.scraper.probeUpstream;

@@ -67,6 +67,9 @@ The scraper now supports base failover in production:
 - primary: `MOVIESDRIVE_API`
 - fallbacks: `MOVIESDRIVE_API_FALLBACKS` (comma-separated)
 - dynamic list: `API_CONFIG_URL` (optional JSON config with `moviesdrive` key)
+- staged search strategy (same host):
+  1. `searchapi.php`
+  2. WordPress REST fallback `/wp-json/wp/v2/posts?search=<imdbId>`
 
 Set these in Vercel if your primary base is blocked from a region.
 

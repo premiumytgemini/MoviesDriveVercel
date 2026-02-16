@@ -59,6 +59,7 @@ For Vercel, set them in **Project Settings > Environment Variables** if you need
 
 ## Runtime Diagnostics
 Build logs only confirm packaging. Upstream scraping failures show in runtime logs and diagnostics.
+Search uses direct-host staged fallback: `searchapi.php` first, then `/wp-json/wp/v2/posts?search=<imdbId>` on the same base.
 
 Protected debug probe (only when `DEBUG_TOKEN` is set):
 ```bash

@@ -198,6 +198,64 @@ test('searchAndGetDocument season title fallback uses document.post_title', asyn
   assert.equal(result.document.permalink, '/landman-missing-season-slug/');
 });
 
+test('searchAndGetDocument uses wp-json fallback and still selects requested season by permalink', async () => {
+  const scraper = new MoviesDriveScraper();
+  const requested = [];
+
+  scraper.http.get = async (url) => {
+    requested.push(url);
+
+    if (url.includes('/searchapi.php')) {
+      return {
+        text: '<html><body>Just a moment...</body></html>',
+        status: 503,
+        headers: { 'content-type': 'text/html' },
+      };
+    }
+
+    if (url.includes('/wp-json/wp/v2/posts?search=tt14186672')) {
+      return {
+        text: JSON.stringify([
+          {
+            id: 49154,
+            link: 'https://new1.moviesdrive.surf/landman-season-2-2025/',
+            title: { rendered: 'Landman (Season 2)' },
+            date: '2026-01-21T21:02:21',
+          },
+          {
+            id: 45488,
+            link: 'https://new1.moviesdrive.surf/landman-season-1/',
+            title: { rendered: 'Landman (Season 1)' },
+            date: '2025-09-26T12:54:44',
+          },
+        ]),
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      };
+    }
+
+    if (url.endsWith('/landman-season-1/')) {
+      return {
+        text: '<html><body><h1>Landman Season 1</h1></body></html>',
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      };
+    }
+
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const result = await scraper.searchAndGetDocument('tt14186672', 1);
+  assert.ok(result);
+  assert.equal(result.document.permalink, '/landman-season-1/');
+
+  const diagnostics = scraper.getUpstreamDiagnostics('tt14186672', 1);
+  assert.ok(diagnostics);
+  assert.equal(diagnostics.selectedSearchStrategy, 'wp-json');
+  assert.equal(diagnostics.selectedClassification, 'wp_json_with_hits');
+  assert.ok(requested.some(url => url.includes('/wp-json/wp/v2/posts?search=tt14186672')));
+});
+
 test('extractSeriesStreams returns strict final FSL/Pixel links sorted high-to-low quality', async () => {
   const scraper = new MoviesDriveScraper();
 

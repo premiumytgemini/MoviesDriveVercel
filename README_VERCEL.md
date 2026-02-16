@@ -45,6 +45,9 @@ Then your project is reading an old config. This repo now uses modern config onl
 - Build logs validate install/build only.
 - Stream extraction failures appear in runtime function logs.
 - If `manifest`/`health` work but streams are empty, check runtime logs and use debug probe below.
+- Search now uses staged direct-host fallback:
+  1. `searchapi.php` (primary)
+  2. `/wp-json/wp/v2/posts?search=<imdbId>` on the same base host
 
 ## Protected Upstream Debug Probe
 Only available when `DEBUG_TOKEN` is set.
