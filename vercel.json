@@ -2,6 +2,7 @@
   "version": 2,
   "framework": null,
   "name": "moviesdrive-stremio-addon",
+  "regions": ["sin1"],
   "rewrites": [
     {
       "source": "/(.*)",

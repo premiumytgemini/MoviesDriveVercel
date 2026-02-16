@@ -15,7 +15,12 @@ class MoviesDriveScraper {
     this.http = new HttpClient();
     this.extractors = new SourceExtractors();
     this.subtitles = new SubtitlesExtractor();
-    this.apiUrl = process.env.MOVIESDRIVE_API || 'https://new1.moviesdrive.surf';
+    this.apiUrl = this.normalizeApiBaseUrl(process.env.MOVIESDRIVE_API) || 'https://new1.moviesdrive.surf';
+    this.apiFallbacks = this.parseApiBaseList(process.env.MOVIESDRIVE_API_FALLBACKS || '');
+    this.apiConfigUrl = process.env.API_CONFIG_URL || '';
+    this.winningBaseCacheTtlMs = 10 * 60 * 1000; // 10 minutes
+    this.dynamicApiConfigTtlMs = 10 * 60 * 1000; // 10 minutes
+    this.upstreamDiagnosticsTtlMs = 20 * 60 * 1000; // 20 minutes
     this.cache = new CacheManager({
       ttl: (process.env.CACHE_TTL || 3600) * 1000, // Convert to ms
       maxSize: 500,
@@ -109,9 +114,10 @@ class MoviesDriveScraper {
    * <h5>Title...</h5>
    * <h5><a href="...">...</a></h5>
    * @param {Function} $ - Cheerio instance
+   * @param {string} [baseUrl=this.apiUrl] - Base URL for resolving relative links
    * @returns {Array<{titleFromH5: string, mdrivePageUrl: string, parsedQuality: number}>}
    */
-  parseMovieDownloadBlocks($) {
+  parseMovieDownloadBlocks($, baseUrl = this.apiUrl) {
     const blocks = [];
     const seen = new Set();
 
@@ -140,7 +146,7 @@ class MoviesDriveScraper {
 
       try {
         if (!href.startsWith('http')) {
-          href = new URL(href, this.apiUrl).href;
+          href = new URL(href, `${baseUrl}/`).href;
         }
       } catch {
         return;
@@ -407,6 +413,301 @@ class MoviesDriveScraper {
     return null;
   }
 
+  normalizeApiBaseUrl(rawUrl) {
+    const candidate = String(rawUrl || '').trim();
+    if (!candidate) {
+      return null;
+    }
+
+    const withScheme = /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`;
+
+    try {
+      const parsed = new URL(withScheme);
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        return null;
+      }
+
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+  }
+
+  parseApiBaseList(rawList) {
+    const values = String(rawList || '')
+      .split(',')
+      .map(item => this.normalizeApiBaseUrl(item))
+      .filter(Boolean);
+
+    return [...new Set(values)];
+  }
+
+  extractApiBaseCandidatesFromConfig(configValue) {
+    if (!configValue) {
+      return [];
+    }
+
+    const candidates = [];
+    const pushCandidate = (value) => {
+      const normalized = this.normalizeApiBaseUrl(value);
+      if (normalized) {
+        candidates.push(normalized);
+      }
+    };
+
+    if (typeof configValue === 'string') {
+      return this.parseApiBaseList(configValue);
+    }
+
+    if (Array.isArray(configValue)) {
+      configValue.forEach(pushCandidate);
+      return [...new Set(candidates)];
+    }
+
+    if (typeof configValue === 'object') {
+      const scalarFields = ['api', 'base', 'url', 'primary'];
+      const arrayFields = ['fallbacks', 'bases', 'apis', 'urls'];
+
+      scalarFields.forEach(field => pushCandidate(configValue[field]));
+      arrayFields.forEach((field) => {
+        const values = configValue[field];
+        if (Array.isArray(values)) {
+          values.forEach(pushCandidate);
+        } else if (typeof values === 'string') {
+          this.parseApiBaseList(values).forEach(pushCandidate);
+        }
+      });
+    }
+
+    return [...new Set(candidates)];
+  }
+
+  async fetchDynamicApiBases() {
+    if (!this.apiConfigUrl) {
+      return [];
+    }
+
+    const cacheKey = `upstream:dynamic-api-bases:${this.apiConfigUrl}`;
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    try {
+      const response = await this.http.get(this.apiConfigUrl, { timeout: 15000 });
+      const textResponse = typeof response.text === 'string' ? response.text : JSON.stringify(response.text);
+      const parsed = JSON.parse(textResponse);
+
+      const moviesdriveConfig =
+        parsed?.moviesdrive ??
+        parsed?.moviesDrive ??
+        parsed?.providers?.moviesdrive ??
+        parsed;
+
+      const candidates = this.extractApiBaseCandidatesFromConfig(moviesdriveConfig);
+      this.cache.set(cacheKey, candidates, this.dynamicApiConfigTtlMs);
+      return candidates;
+    } catch (error) {
+      console.warn(`[MoviesDrive] Dynamic API config fetch failed from ${this.apiConfigUrl}: ${error.message}`);
+      this.cache.set(cacheKey, [], this.dynamicApiConfigTtlMs);
+      return [];
+    }
+  }
+
+  async buildSearchApiCandidates() {
+    const candidates = [];
+    const seen = new Set();
+    const addCandidate = (value) => {
+      const normalized = this.normalizeApiBaseUrl(value);
+      if (!normalized || seen.has(normalized)) {
+        return;
+      }
+
+      seen.add(normalized);
+      candidates.push(normalized);
+    };
+
+    const cachedWinner = this.cache.get('upstream:winner-base');
+    addCandidate(cachedWinner);
+    addCandidate(this.apiUrl);
+    this.apiFallbacks.forEach(addCandidate);
+
+    const dynamicBases = await this.fetchDynamicApiBases();
+    dynamicBases.forEach(addCandidate);
+
+    if (candidates.length === 0) {
+      addCandidate('https://new1.moviesdrive.surf');
+    }
+
+    return candidates;
+  }
+
+  classifySearchResponse(response) {
+    const status = response?.status ?? null;
+    const headers = response?.headers || {};
+    const contentType = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+    const text = typeof response?.text === 'string' ? response.text : JSON.stringify(response?.text || '');
+    const trimmed = text.trim();
+    const looksJson = contentType.includes('json') || /^[\[{]/.test(trimmed);
+    const challengePattern = /just\s+a\s+moment|captcha|cloudflare|attention required|cf-browser-verification/i;
+
+    if (!looksJson) {
+      return {
+        classification: 'non_json_or_challenge',
+        status,
+        contentType,
+        reason: challengePattern.test(trimmed) ? 'upstream_challenge_page' : 'non_json_search_response',
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(trimmed);
+      const hits = Array.isArray(parsed?.hits) ? parsed.hits : [];
+      if (hits.length > 0) {
+        return {
+          classification: 'valid_json_with_hits',
+          status,
+          contentType,
+          hitsCount: hits.length,
+          parsed,
+        };
+      }
+
+      return {
+        classification: 'valid_json_no_hits',
+        status,
+        contentType,
+        hitsCount: 0,
+        parsed,
+      };
+    } catch (error) {
+      return {
+        classification: 'non_json_or_challenge',
+        status,
+        contentType,
+        reason: `json_parse_error:${error.message}`,
+      };
+    }
+  }
+
+  buildUpstreamDiagnosticsKey(imdbId, season) {
+    return `upstream:diag:${imdbId}${season ? `:S${season}` : ''}`;
+  }
+
+  setUpstreamDiagnostics(imdbId, season, diagnostics) {
+    const key = this.buildUpstreamDiagnosticsKey(imdbId, season);
+    const payload = {
+      imdbId,
+      season: season || null,
+      timestamp: new Date().toISOString(),
+      ...diagnostics,
+    };
+
+    this.cache.set(key, payload, this.upstreamDiagnosticsTtlMs);
+    return payload;
+  }
+
+  getUpstreamDiagnostics(imdbId, season = null) {
+    const key = this.buildUpstreamDiagnosticsKey(imdbId, season);
+    return this.cache.get(key);
+  }
+
+  logNoStreamDiagnostics(imdbId, season, diagnostics, reason) {
+    if (!diagnostics) {
+      return;
+    }
+
+    const attemptSummary = Array.isArray(diagnostics.attempts)
+      ? diagnostics.attempts
+          .map(attempt => `${attempt.base}:${attempt.classification}`)
+          .join(', ')
+      : 'none';
+
+    console.warn(
+      `[MoviesDrive] No streams diagnostics for ${imdbId}${season ? ` S${season}` : ''}: reason=${
+        reason || diagnostics.finalReason || 'unknown'
+      }, selectedBase=${diagnostics.selectedBase || 'none'}, attempts=[${attemptSummary}]`,
+    );
+  }
+
+  async resolveSearchWithFailover(imdbId, season) {
+    const candidateBases = await this.buildSearchApiCandidates();
+    const diagnostics = {
+      candidateBases,
+      attempts: [],
+      selectedBase: null,
+      selectedClassification: null,
+      firstFailureReason: null,
+      finalReason: null,
+    };
+
+    for (const baseUrl of candidateBases) {
+      const searchUrl = `${baseUrl}/searchapi.php?q=${encodeURIComponent(imdbId)}`;
+      console.log(`[MoviesDrive] Searching at: ${searchUrl}`);
+
+      try {
+        const response = await this.http.get(searchUrl);
+        const classified = this.classifySearchResponse(response);
+        diagnostics.attempts.push({
+          base: baseUrl,
+          searchUrl,
+          classification: classified.classification,
+          hitsCount: classified.hitsCount ?? null,
+          status: classified.status ?? null,
+          contentType: classified.contentType || null,
+          reason: classified.reason || null,
+        });
+
+        if (!diagnostics.firstFailureReason && classified.classification !== 'valid_json_with_hits') {
+          diagnostics.firstFailureReason = classified.reason || classified.classification;
+        }
+
+        if (classified.classification === 'valid_json_with_hits') {
+          diagnostics.selectedBase = baseUrl;
+          diagnostics.selectedClassification = classified.classification;
+          diagnostics.finalReason = 'search_hits_found';
+          this.cache.set('upstream:winner-base', baseUrl, this.winningBaseCacheTtlMs);
+
+          return {
+            selectedBase: baseUrl,
+            searchData: classified.parsed,
+            diagnostics,
+          };
+        }
+      } catch (error) {
+        diagnostics.attempts.push({
+          base: baseUrl,
+          searchUrl,
+          classification: 'transport_error',
+          hitsCount: null,
+          status: null,
+          contentType: null,
+          reason: error.message,
+        });
+
+        if (!diagnostics.firstFailureReason) {
+          diagnostics.firstFailureReason = `transport_error:${error.message}`;
+        }
+      }
+    }
+
+    const hadNoHitsResponse = diagnostics.attempts.some(
+      attempt => attempt.classification === 'valid_json_no_hits',
+    );
+    diagnostics.finalReason = hadNoHitsResponse ? 'no_hits_from_all_candidates' : 'no_usable_search_response';
+
+    return {
+      selectedBase: null,
+      searchData: null,
+      diagnostics,
+    };
+  }
+
+  async probeUpstream(imdbId, season = null) {
+    await this.searchAndGetDocument(imdbId, season, { forceRefresh: true, diagnosticsOnly: true });
+    return this.getUpstreamDiagnostics(imdbId, season);
+  }
+
   parseFileSizeToMB(fileSize) {
     const match = String(fileSize || '').match(/(\d+(?:\.\d+)?)\s*(TB|GB|MB)/i);
     if (!match) {
@@ -465,9 +766,10 @@ class MoviesDriveScraper {
    * - next h5 link: "... Single Episode"
    * @param {Function} $ - Cheerio instance
    * @param {number} season - Requested season number
+   * @param {string} [baseUrl=this.apiUrl] - Base URL for resolving relative links
    * @returns {Array<{seasonHeadingTitle:string,quality:number,mdriveArchiveUrl:string,perEpisodeSizeIfPresent:string|null}>}
    */
-  parseSeriesSingleEpisodeBlocks($, season) {
+  parseSeriesSingleEpisodeBlocks($, season, baseUrl = this.apiUrl) {
     const blocks = [];
     const seen = new Set();
     const h5Nodes = $('h5').toArray();
@@ -513,7 +815,7 @@ class MoviesDriveScraper {
 
       try {
         if (!href.startsWith('http')) {
-          href = new URL(href, this.apiUrl).href;
+          href = new URL(href, `${baseUrl}/`).href;
         }
       } catch {
         continue;
@@ -622,26 +924,28 @@ class MoviesDriveScraper {
    * @param {number} [season] - Season number (for series)
    * @returns {Promise<Object|null>} Search result with document
    */
-  async searchAndGetDocument(imdbId, season) {
+  async searchAndGetDocument(imdbId, season, options = {}) {
     try {
+      const { forceRefresh = false, diagnosticsOnly = false } = options;
+      const requestedSeason = season ? Math.max(1, parseInt(season, 10) || 1) : null;
+
       // Check cache first
-      const cacheKey = season ? `search:${imdbId}:S${season}` : `search:${imdbId}`;
-      const cached = this.cache.get(cacheKey);
-      if (cached) {
-        console.log(`[MoviesDrive] Cache hit for ${imdbId}${season ? ` S${season}` : ''}`);
-        return cached;
+      const cacheKey = requestedSeason ? `search:${imdbId}:S${requestedSeason}` : `search:${imdbId}`;
+      if (!forceRefresh && !diagnosticsOnly) {
+        const cached = this.cache.get(cacheKey);
+        if (cached) {
+          console.log(`[MoviesDrive] Cache hit for ${imdbId}${requestedSeason ? ` S${requestedSeason}` : ''}`);
+          return cached;
+        }
       }
 
-      // Search API
-      const searchUrl = `${this.apiUrl}/searchapi.php?q=${imdbId}`;
-      console.log(`[MoviesDrive] Searching at: ${searchUrl}`);
-      
-      const response = await this.http.get(searchUrl);
-      const textResponse = typeof response.text === 'string' ? response.text : JSON.stringify(response.text);
-      const searchData = JSON.parse(textResponse);
+      const { selectedBase, searchData, diagnostics } = await this.resolveSearchWithFailover(imdbId, requestedSeason);
+      this.setUpstreamDiagnostics(imdbId, requestedSeason, diagnostics);
 
-      if (!searchData.hits || searchData.hits.length === 0) {
-        console.log(`[MoviesDrive] No results found for ${imdbId}`);
+      if (!searchData?.hits?.length || !selectedBase) {
+        console.log(
+          `[MoviesDrive] No usable search results for ${imdbId}${requestedSeason ? ` S${requestedSeason}` : ''} (${diagnostics.finalReason})`,
+        );
         return null;
       }
 
@@ -651,9 +955,10 @@ class MoviesDriveScraper {
       const exactImdbHits = hits.filter(hit => hit?.document?.imdb_id === imdbId);
       const candidateHits = exactImdbHits.length > 0 ? exactImdbHits : hits;
 
-      if (season) {
-        const requestedSeason = Math.max(1, parseInt(season, 10) || 1);
-        console.log(`[MoviesDrive] Looking for season ${requestedSeason} in ${candidateHits.length} candidate result(s)`);
+      if (requestedSeason) {
+        console.log(
+          `[MoviesDrive] Looking for season ${requestedSeason} in ${candidateHits.length} candidate result(s) from ${selectedBase}`,
+        );
 
         candidateHits.forEach((hit, index) => {
           const permalink = hit?.document?.permalink || '';
@@ -709,11 +1014,41 @@ class MoviesDriveScraper {
         return null;
       }
 
+      const selectedDiagnostics = this.getUpstreamDiagnostics(imdbId, requestedSeason) || diagnostics;
+      this.setUpstreamDiagnostics(imdbId, requestedSeason, {
+        ...selectedDiagnostics,
+        selectedBase,
+        selectedPermalink: document.permalink,
+      });
+
+      if (diagnosticsOnly) {
+        return {
+          document,
+          baseUrl: selectedBase,
+          diagnostics: this.getUpstreamDiagnostics(imdbId, requestedSeason) || diagnostics,
+          html: '',
+          $: load(''),
+        };
+      }
+
       // Fetch the content page
-      const contentUrl = `${this.apiUrl}${document.permalink}`;
+      const contentUrl = new URL(document.permalink, `${selectedBase}/`).href;
       console.log(`[MoviesDrive] Fetching content page: ${contentUrl}`);
-      
-      const contentResponse = await this.http.get(contentUrl);
+
+      let contentResponse;
+      try {
+        contentResponse = await this.http.get(contentUrl);
+      } catch (error) {
+        const latestDiagnostics = this.getUpstreamDiagnostics(imdbId, requestedSeason) || diagnostics;
+        this.setUpstreamDiagnostics(imdbId, requestedSeason, {
+          ...latestDiagnostics,
+          finalReason: 'content_fetch_error',
+          contentUrl,
+          contentError: error.message,
+        });
+        throw error;
+      }
+
       const contentText = typeof contentResponse.text === 'string' ? contentResponse.text : JSON.stringify(contentResponse.text);
       const $ = load(contentText);
 
@@ -721,10 +1056,20 @@ class MoviesDriveScraper {
         document,
         html: contentText,
         $: $,
+        baseUrl: selectedBase,
       };
 
+      const latestDiagnostics = this.getUpstreamDiagnostics(imdbId, requestedSeason) || diagnostics;
+      this.setUpstreamDiagnostics(imdbId, requestedSeason, {
+        ...latestDiagnostics,
+        finalReason: 'content_page_fetched',
+        contentUrl,
+      });
+
       // Cache the result
-      this.cache.set(cacheKey, result);
+      if (!diagnosticsOnly) {
+        this.cache.set(cacheKey, result);
+      }
       
       return result;
     } catch (error) {
@@ -743,12 +1088,15 @@ class MoviesDriveScraper {
     console.log(`[MoviesDrive] Getting streams for movie ${imdbId}`);
     
     const result = await this.searchAndGetDocument(imdbId);
-    if (!result) return [];
+    if (!result) {
+      this.logNoStreamDiagnostics(imdbId, null, this.getUpstreamDiagnostics(imdbId), 'search_failed');
+      return [];
+    }
 
-    const { $ } = result;
+    const { $, baseUrl } = result;
     const allStreams = [];
 
-    const resolutionBlocks = this.parseMovieDownloadBlocks($);
+    const resolutionBlocks = this.parseMovieDownloadBlocks($, baseUrl || this.apiUrl);
     console.log(`[MoviesDrive] Found ${resolutionBlocks.length} movie resolution block(s) for ${imdbId}`);
 
     for (const block of resolutionBlocks) {
@@ -833,6 +1181,10 @@ class MoviesDriveScraper {
       }
     }
 
+    if (uniqueStreams.length === 0) {
+      this.logNoStreamDiagnostics(imdbId, null, this.getUpstreamDiagnostics(imdbId), 'no_final_streams');
+    }
+
     console.log(`[MoviesDrive] Total streams: ${uniqueStreams.length}`);
     return uniqueStreams;
   }
@@ -847,13 +1199,16 @@ class MoviesDriveScraper {
   async extractSeriesStreams(imdbId, season, episode) {
     console.log(`[MoviesDrive] Getting streams for series ${imdbId} S${season}E${episode}`);
     const result = await this.searchAndGetDocument(imdbId, season);
-    if (!result) return [];
+    if (!result) {
+      this.logNoStreamDiagnostics(imdbId, season, this.getUpstreamDiagnostics(imdbId, season), 'search_failed');
+      return [];
+    }
 
-    const { $, document } = result;
+    const { $, document, baseUrl } = result;
     const allStreams = [];
 
     try {
-      const seriesBlocks = this.parseSeriesSingleEpisodeBlocks($, season);
+      const seriesBlocks = this.parseSeriesSingleEpisodeBlocks($, season, baseUrl || this.apiUrl);
       console.log(`[MoviesDrive] Found ${seriesBlocks.length} series resolution block(s) for S${season}`);
 
       for (const block of seriesBlocks) {
@@ -968,6 +1323,10 @@ class MoviesDriveScraper {
       seenUrls.add(stream.url);
       const { _sizeMb, ...cleanStream } = stream;
       uniqueStreams.push(cleanStream);
+    }
+
+    if (uniqueStreams.length === 0) {
+      this.logNoStreamDiagnostics(imdbId, season, this.getUpstreamDiagnostics(imdbId, season), 'no_final_streams');
     }
 
     console.log(`[MoviesDrive] Total streams: ${uniqueStreams.length}`);

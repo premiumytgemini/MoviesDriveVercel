@@ -23,6 +23,7 @@ Server defaults:
 - `GET /subtitles/:type/:id.json`
 - `GET /catalog/:type/:id.json`
 - `GET /meta/:type/:id.json`
+- `GET /debug/upstream/:imdbId` (token-protected, optional)
 
 Examples:
 - Movie: `/stream/movie/tt32820897.json`
@@ -38,6 +39,7 @@ Examples:
 7. Click **Deploy**.
 
 No manual server start command is required on Vercel.
+Runtime region is pinned to `sin1` in `vercel.json`.
 
 If Vercel shows:
 `The functions property cannot be used in conjunction with the builds property`
@@ -46,11 +48,23 @@ make sure the latest `vercel.json` is deployed (this repo uses modern config wit
 ## Environment Variables
 Optional (safe defaults exist):
 - `MOVIESDRIVE_API` (default: `https://new1.moviesdrive.surf`)
+- `MOVIESDRIVE_API_FALLBACKS` (comma-separated fallback bases)
+- `API_CONFIG_URL` (optional JSON config URL for dynamic API bases)
 - `CACHE_TTL` (default: `3600`)
 - `REQUEST_TIMEOUT` (default: `10000`)
 - `USER_AGENT`
+- `DEBUG_TOKEN` (enables `/debug/upstream/:imdbId`)
 
 For Vercel, set them in **Project Settings > Environment Variables** if you need overrides.
+
+## Runtime Diagnostics
+Build logs only confirm packaging. Upstream scraping failures show in runtime logs and diagnostics.
+
+Protected debug probe (only when `DEBUG_TOKEN` is set):
+```bash
+curl "https://<deployment>/debug/upstream/tt32820897?token=<DEBUG_TOKEN>"
+curl "https://<deployment>/debug/upstream/tt14186672?season=1&token=<DEBUG_TOKEN>"
+```
 
 ## Quick Verification After Deploy
 Replace `<deployment>` with your Vercel URL:

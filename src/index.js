@@ -63,6 +63,52 @@ app.get('/manifest.json', (req, res) => {
 });
 
 /**
+ * Protected upstream diagnostics endpoint.
+ * Enabled only when DEBUG_TOKEN is configured.
+ */
+app.get('/debug/upstream/:imdbId', async (req, res) => {
+  try {
+    const debugToken = process.env.DEBUG_TOKEN;
+    if (!debugToken) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+
+    const providedToken =
+      (typeof req.headers['x-debug-token'] === 'string' && req.headers['x-debug-token']) ||
+      (typeof req.query.token === 'string' ? req.query.token : '');
+
+    if (!providedToken || providedToken !== debugToken) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const imdbId = normalizeImdbId(req.params.imdbId);
+    if (!imdbId) {
+      return res.status(400).json({ error: 'Invalid IMDB ID' });
+    }
+
+    const seasonQuery = Number.parseInt(req.query.season, 10);
+    const season = Number.isInteger(seasonQuery) && seasonQuery > 0 ? seasonQuery : null;
+    const refresh = String(req.query.refresh || '1') !== '0';
+
+    if (refresh) {
+      await scraper.probeUpstream(imdbId, season);
+    }
+
+    const diagnostics = scraper.getUpstreamDiagnostics(imdbId, season);
+
+    return res.json({
+      imdbId,
+      season,
+      refreshed: refresh,
+      diagnostics: diagnostics || null,
+    });
+  } catch (error) {
+    console.error('[API] Debug upstream error:', error.message);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+/**
  * Catalog endpoint
  */
 app.get('/catalog/:type/:id.json', async (req, res) => {
@@ -301,3 +347,4 @@ if (isDirectExecution) {
 }
 
 export default app;
+export const __internal = { scraper };

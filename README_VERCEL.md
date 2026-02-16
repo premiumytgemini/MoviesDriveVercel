@@ -10,6 +10,7 @@ Import repository in Vercel and click Deploy. No manual server process needed.
 - `src/index.js`: exports Express app and only listens when run directly
 - `vercel.json`: modern config (`functions` + rewrites/headers, no legacy `builds`)
 - `vercel.json` also sets `"framework": null` so Vercel treats this as **Other**
+- `vercel.json` pins runtime region to `sin1` for better upstream reachability
 
 ## Deploy Steps
 1. Push code to GitHub branch (typically `main`).
@@ -33,9 +34,25 @@ Then your project is reading an old config. This repo now uses modern config onl
 
 ## Recommended Environment Variables (Optional)
 - `MOVIESDRIVE_API=https://new1.moviesdrive.surf`
+- `MOVIESDRIVE_API_FALLBACKS=https://new2.moviesdrive.surf,https://new3.moviesdrive.surf`
+- `API_CONFIG_URL=https://example.com/providers.json`
 - `CACHE_TTL=7200`
 - `REQUEST_TIMEOUT=15000`
 - `MAX_CONCURRENT_REQUESTS=5`
+- `DEBUG_TOKEN=<strong-random-token>`
+
+## Runtime vs Build Logs
+- Build logs validate install/build only.
+- Stream extraction failures appear in runtime function logs.
+- If `manifest`/`health` work but streams are empty, check runtime logs and use debug probe below.
+
+## Protected Upstream Debug Probe
+Only available when `DEBUG_TOKEN` is set.
+
+```bash
+curl "https://<deployment>/debug/upstream/tt32820897?token=<DEBUG_TOKEN>"
+curl "https://<deployment>/debug/upstream/tt14186672?season=1&token=<DEBUG_TOKEN>"
+```
 
 ## Post-Deploy Smoke Test
 ```bash
